@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Mesh Doctor - Topology & UV Checker",
     "author": "AI Assistant",
-    "version": (1, 4, 0),
+    "version": (1, 5, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N-Panel) > Mesh Doctor",
     "description": "Kiểm tra, chọn và sửa nhanh lỗi Topology (Maya Cleanup) & UV trên mọi object đang chọn",
@@ -11,10 +11,12 @@ bl_info = {
 import importlib.util
 import math
 import os
+from collections import deque
 
 import bmesh
 import bpy
-from mathutils import Vector
+import numpy as np
+from mathutils import Matrix, Vector
 from mathutils.kdtree import KDTree
 
 # (mã, tên, mô tả, icon, mức độ): 'ERROR' = đỏ, phải sửa; 'WARN' = vàng, cần biết, không chắc là lỗi
@@ -30,6 +32,7 @@ CHECK_TYPES = [
     ("CONCAVE", "Concave Faces", "Mặt bị lõm (có góc trong > 180 độ) hoặc tự cắt chính nó", "MOD_WAVE", 'ERROR'),
     ("ZERO_FACE", "Zero Area Faces", "Mặt bị ép dẹt, bề ngang gần bằng 0", "FULLSCREEN_EXIT", 'ERROR'),
     ("ZERO_EDGE", "Zero Length Edges", "Cạnh có độ dài gần bằng 0", "SHORTDISPLAY", 'ERROR'),
+    ("SHORT_EDGE", "Short Edges", "Cạnh ngắn hơn mức tối thiểu (mm thật, tính cả Unit Scale và scale của object)", "DRIVER_DISTANCE", 'ERROR'),
     ("UV_STRETCH", "UV Stretch (Bị giãn)", "Mặt có UV bị kéo giãn góc hoặc sai lệch tỷ lệ cạnh so với 3D", "MOD_UVPROJECT", 'ERROR'),
     ("UV_COMPRESS", "UV Compress (Bị nén)", "Mặt có diện tích UV bị bóp quá nhỏ so với mật độ trung bình hoặc bằng 0", "FULLSCREEN_EXIT", 'ERROR'),
     ("UV_FLIPPED", "UV Flipped (Lật ngược)", "Mặt có UV bị lật ngược mặt trái (gây lỗi khi Bake Normal)", "UV_SYNC_SELECT", 'ERROR'),
@@ -67,6 +70,17 @@ class MESHDOCTOR_Properties(bpy.types.PropertyGroup):
         max=0.01,
         precision=6
     )
+    short_edge_mm: bpy.props.FloatProperty(
+        name="Cạnh tối thiểu (mm)",
+        description="Cạnh ngắn hơn mức này bị báo ở mục Short Edges, Fix sẽ nới ra đủ mức này. "
+                    "Tính theo mm thật: có tính Unit Scale của scene và scale của object",
+        default=0.1,
+        min=0.0001,
+        max=1000.0,
+        precision=3,
+        step=1,
+        update=lambda self, _context: setattr(self, "count_SHORT_EDGE", -1)
+    )
     uv_stretch_limit: bpy.props.FloatProperty(
         name="UV Stretch Limit",
         description="Ngưỡng báo lỗi kéo giãn UV (càng nhỏ kiểm tra càng khắt khe)",
@@ -100,6 +114,7 @@ class MESHDOCTOR_Properties(bpy.types.PropertyGroup):
     count_CONCAVE: bpy.props.IntProperty(default=-1)
     count_ZERO_FACE: bpy.props.IntProperty(default=-1)
     count_ZERO_EDGE: bpy.props.IntProperty(default=-1)
+    count_SHORT_EDGE: bpy.props.IntProperty(default=-1)
     count_UV_STRETCH: bpy.props.IntProperty(default=-1)
     count_UV_COMPRESS: bpy.props.IntProperty(default=-1)
     count_UV_FLIPPED: bpy.props.IntProperty(default=-1)
@@ -144,6 +159,7 @@ class _Work:
     """Bản sao bmesh để kiểm tra: không đụng tới vùng chọn, phần đang ẩn hay mode của user."""
 
     def __init__(self, obj):
+        self.obj = obj
         me = obj.data
         if me.is_editmode:
             self.bm = bmesh.from_edit_mesh(me).copy()
@@ -897,6 +913,8 @@ def find_issue(work, check_type, props):
         faces = [f for f in bm.faces if is_face_flat(f, props.zero_threshold)]
     elif check_type == "ZERO_EDGE":
         edges = [e for e in bm.edges if e.calc_length() <= props.zero_threshold]
+    elif check_type == "SHORT_EDGE":
+        edges = find_short_edges(bm, mm_matrix(work.obj, props.id_data), props.short_edge_mm, props.zero_threshold)
     elif check_type in UV_TYPES:
         uv_layer = bm.loops.layers.uv.active
         if not uv_layer:
@@ -1306,6 +1324,461 @@ def fix_zero(context, objs, check_type):
 
 
 # -------------------------------------------------------------------
+# CẠNH NGẮN
+# Tính theo mm thật (Unit Scale của scene + scale của object). Nới 1 cụm cạnh ngắn = phóng cụm đó quanh "tâm" là chỗ các mặt
+# lớn xung quanh cắt nhau → đỉnh trượt trên chính các mặt đó: mặt phẳng vẫn phẳng, góc vẫn đứng yên, vát / bo chỉ to ra.
+# Không hợp (cụm dài ngắn lẫn lộn, kẹt cạnh bên) thì đẩy từng cạnh, đỉnh vẫn chỉ trượt trên mặt lớn. Vẫn không được thì để nguyên.
+# -------------------------------------------------------------------
+# 1 đỉnh dời tối đa bao nhiêu lần độ dài tối thiểu. Cần nhiều hơn = lưới quá dày, nới ra sẽ méo hình → để nguyên
+WIDEN_MOVE = 2.0            # trượt trên 1 mặt phẳng
+WIDEN_CORNER = 5.0          # vát / bo giữa 2 mặt trở lên: trượt ra xa góc, 2 mặt vẫn phẳng
+WIDEN_OFF = 0.6             # rời khỏi mặt phẳng (2 mặt lệch tầng, khe kẹt): chỉ chịu 1 chút
+FLOAT_NOISE = 2.4e-7        # sai số tương đối của tọa độ float
+
+
+def mm_matrix(obj, scene):
+    """Đổi vector local của mesh ra mm thật."""
+    unit = scene.unit_settings
+    scale = 1000.0 * (unit.scale_length if unit.system != 'NONE' else 1.0)
+    m = obj.matrix_world.to_3x3()
+    if min(c.length for c in m.col) < 1e-9 or abs(m.determinant()) < 1e-24:
+        m = Matrix.Identity(3)                  # object bị scale về 0
+    return m * scale
+
+
+def is_short(a, b, limit):
+    """a, b: 2 đầu cạnh (mm). Bớt sai số float để cạnh dài đúng bằng mức tối thiểu không bị báo."""
+    length = (a - b).length
+    return length < limit and length < limit * 0.9999 - FLOAT_NOISE * max(map(abs, (*a, *b)))
+
+
+def find_short_edges(bm, to_mm, limit, zero):
+    """Cạnh ngắn hơn limit (mm). Cạnh gần bằng 0 đã có mục Zero Length Edges lo (gộp lại, không nới)."""
+    co = [to_mm @ v.co for v in bm.verts]
+    found = []
+    for e in bm.edges:
+        a, b = e.verts
+        if is_short(co[a.index], co[b.index], limit) and e.calc_length() > zero:
+            found.append(e)
+    return found
+
+
+def plane_normal(points):
+    normal = Vector()
+    for i, p in enumerate(points):
+        normal += (points[i - 1] - points[0]).cross(p - points[0])
+    return normal.normalized()
+
+
+class _Cluster:
+    """1 cụm cạnh ngắn nối nhau."""
+
+    def __init__(self, name, nodes, edges):
+        self.name, self.nodes, self.edges = name, nodes, edges
+        self.even = 1.0                         # tỉ lệ nới chung của cả dải vát
+        self.mixed = False                      # cạnh dài ngắn lẫn lộn
+
+
+class _Widen:
+    """Nới cạnh ngắn của 1 mesh. Nút (node) = các đỉnh trùng vị trí, luôn đi cùng nhau để không hở đường nối."""
+
+    def __init__(self, bm, to_mm, limit, zero):
+        for seq in (bm.verts, bm.edges, bm.faces):
+            seq.ensure_lookup_table()
+            seq.index_update()
+        self.bm, self.limit, self.zero = bm, limit, zero
+        self.to_mm = to_mm
+        self.base = [to_mm @ v.co for v in bm.verts]
+        self.short = find_short_edges(bm, to_mm, limit, zero)
+        self.node, self.members, self.move = {}, {}, {}
+        self._width, self._plane, self._planes, self._links = {}, {}, {}, {}
+        self.kd = None
+        if self.short:
+            self.kd = KDTree(len(self.base))
+            for i, co in enumerate(self.base):
+                self.kd.insert(co, i)
+            self.kd.balance()
+        self.short_ids = {e.index for e in self.short}
+        self.active = {self.node_of(v) for e in self.short for v in e.verts}
+
+    # ---- hình học
+    def noise(self, co):
+        return FLOAT_NOISE * max(map(abs, co))
+
+    def target(self, co):
+        return self.limit * 1.001 + 2.0 * self.noise(co)
+
+    def node_of(self, vert):
+        i = vert.index
+        if i not in self.node:
+            group, stack = {i}, [i]
+            while stack:
+                k = stack.pop()
+                near = {j for _c, j, _d in self.kd.find_range(self.base[k], max(self.noise(self.base[k]), self.limit * 0.01))}
+                near.update(e.other_vert(self.bm.verts[k]).index for e in self.bm.verts[k].link_edges if e.calc_length() <= self.zero)
+                for j in near - group:
+                    group.add(j)
+                    stack.append(j)
+            name = min(group)
+            for j in group:
+                self.node[j] = name
+            self.members[name] = [self.bm.verts[j] for j in sorted(group)]
+            self.move[name] = Vector()
+        return self.node[i]
+
+    def links(self, node):
+        """[(cạnh, đỉnh của nút này, đỉnh đầu kia, nút đầu kia)]"""
+        if node not in self._links:
+            found = []
+            for v in self.members[node]:
+                for e in v.link_edges:
+                    other = e.other_vert(v)
+                    if self.node_of(other) != node:
+                        found.append((e, v.index, other.index, self.node_of(other)))
+            self._links[node] = found
+        return self._links[node]
+
+    def points(self, face):
+        return [self.base[v.index] for v in face.verts]
+
+    def is_strip(self, face):
+        """Mặt mỏng như dải vát: nới cạnh ngắn thì nó phải được xoay / rộng ra. Không phải mặt cần giữ nguyên."""
+        if face not in self._width:
+            pts = self.points(face)
+            a = max(pts, key=lambda p: (p - pts[0]).length_squared)
+            b = max(pts, key=lambda p: (p - a).length_squared)
+            side = plane_normal(pts).cross(b - a)
+            side = [(p - a).dot(side.normalized()) for p in pts] if side.length > 1e-12 else [0.0]
+            strip = max(side) - min(side) < self.limit * 3.0
+            if not strip:                       # dải vát to dần: 2 cạnh kề cạnh ngắn gần song song
+                loops = list(face.loops)
+                for k, loop in enumerate(loops):
+                    if loop.edge.index in self.short_ids:
+                        n = len(pts)
+                        u, w = pts[k - 1] - pts[k], pts[(k + 2) % n] - pts[(k + 1) % n]
+                        if u.length > self.limit and w.length > self.limit and u.normalized().dot(w.normalized()) > 0.9:
+                            strip = True
+                            break
+            self._width[face] = strip
+        return self._width[face]
+
+    def plane(self, face):
+        """(normal, 1 điểm, mặt gốc) của mặt lớn mà mặt này nằm phẳng cùng. None = dải vát."""
+        if face not in self._plane:
+            pts = self.points(face)
+            found = None
+            if not self.is_strip(face):
+                found = plane_normal(pts), pts[0], face
+            else:
+                seen, ring = {face}, [face]
+                for _ in range(3):
+                    ring = [g for f in ring for e in f.edges for g in e.link_faces]
+                    ring = [g for g in dict.fromkeys(ring) if g not in seen]
+                    seen.update(ring)
+                    for g in ring:
+                        if self.is_strip(g):
+                            continue
+                        normal, origin = plane_normal(self.points(g)), g.verts[0].index
+                        origin = self.base[origin]
+                        if all(abs((p - origin).dot(normal)) <= self.limit * 0.005 + self.noise(p) * 2.0 for p in pts):
+                            found = normal, origin, g
+                            break
+                    if found:
+                        break
+            self._plane[face] = found
+        return self._plane[face]
+
+    def planes(self, node):
+        """Các mặt phẳng mà nút phải nằm yên trên đó: [(normal, điểm, trôi)].
+        trôi = mọi đỉnh của mặt đều đang được nới (vd 2 mặt của tấm mỏng) nên cả mặt có thể tịnh tiến."""
+        if node not in self._planes:
+            found = []
+
+            def keep(normal, point, floating):
+                for i, (n, p, f) in enumerate(found):
+                    if abs(n.dot(normal)) > 0.99985 and abs((point - p).dot(n)) <= self.limit * 0.02:
+                        found[i] = n, p, f and floating
+                        return
+                if normal.length > 0.5:
+                    found.append((normal, point, floating))
+
+            for v in self.members[node]:
+                here = self.base[v.index]
+                for f in v.link_faces:
+                    plane = self.plane(f)
+                    if plane:
+                        normal, _origin, owner = plane
+                        keep(normal, here, all(self.node_of(w) in self.active for w in owner.verts))
+                for e in v.link_edges:          # mép hở: chỉ trượt dọc theo mép
+                    if e.is_boundary and e.index not in self.short_ids and e.calc_length() > self.zero:
+                        far = e.other_vert(v)
+                        twins = sum(len(o.link_faces) for o, _i, _j, other in self.links(node) if other == self.node_of(far))
+                        if twins > 1:           # không phải mép hở: 2 mặt sát nhau chỉ chưa weld
+                            continue
+                        normal = plane_normal(self.points(e.link_faces[0])).cross(self.base[far.index] - here).normalized()
+                        keep(normal, here, self.node_of(far) in self.active)
+            self._planes[node] = found
+        return self._planes[node]
+
+    # ---- cách 1: phóng cả cụm quanh chỗ các mặt lớn cắt nhau
+    def apex(self, nodes, anchored):
+        """(tâm, độ lệch xa nhất tới các mặt, số hướng bị các mặt khóa)."""
+        center = sum((self.base[n] for n in nodes), Vector()) / len(nodes)
+        kept = []
+        for node in nodes:
+            for normal, point, floating in self.planes(node):
+                if anchored and floating:
+                    continue
+                offset = normal.dot(point - center)
+                if not any(abs(n.dot(normal)) > 0.99985 and abs(d - offset * n.dot(normal)) <= self.limit * 0.02 for n, d in kept):
+                    kept.append((normal, offset))
+        if not kept:
+            return center, 0.0, 0
+        n = np.array([tuple(k[0]) for k in kept])
+        d = np.array([k[1] for k in kept])
+        values, axes = np.linalg.eigh(n.T @ n)
+        solid = values > 0.015 * len(kept)      # gần song song: coi như cùng 1 mặt, không lấy giao tuyến ở xa
+        rhs = axes.T @ (n.T @ d)
+        x = axes @ np.where(solid, rhs / np.where(solid, values, 1.0), 0.0)
+        return center + Vector(x), float(np.abs(n @ x - d).max()), int(solid.sum())
+
+    def scaled(self, nodes, center, factor):
+        out = {}
+        for node in nodes:
+            at = self.base[node] + self.move[node]
+            out[node] = self.move[node] + (at - center) * (factor - 1.0)
+        return out
+
+    # ---- cách 2: đẩy từng cạnh, mỗi đỉnh chỉ trượt trên mặt lớn của nó
+    def free_axes(self, node, rule):
+        """Các hướng bị khóa của nút (vuông góc nhau)."""
+        axes = []
+        if rule != 'FREE':
+            for normal, _p, floating in self.planes(node):
+                if rule == 'ANCHORED' and floating:
+                    continue
+                rest = normal.copy()
+                for a in axes:
+                    rest -= a * rest.dot(a)
+                if rest.length > 0.17:
+                    axes.append(rest.normalized())
+        return axes
+
+    def push(self, edges, rule, cap):
+        """Trả về {nút: độ dời} hoặc None nếu kẹt / phải dời quá xa."""
+        moves, locked = {}, {}
+
+        def slide(node, way):
+            if node not in locked:
+                locked[node] = self.free_axes(node, rule)
+            way = way.copy()
+            for a in locked[node]:
+                way -= a * way.dot(a)
+            return way
+
+        queue, waiting = deque(edges), set(edges)
+        for _ in range(min(400 + 200 * len(edges), 20000)):
+            if not queue:
+                return moves
+            e = queue.popleft()
+            waiting.discard(e)
+            i, j = (v.index for v in e.verts)
+            a, b = self.node_of(e.verts[0]), self.node_of(e.verts[1])
+            if a == b:
+                continue
+            line = self.base[j] + moves.get(b, self.move[b]) - self.base[i] - moves.get(a, self.move[a])
+            want = self.target(self.base[i])
+            length = line.length
+            if length >= want * 0.9999 or e.calc_length() <= self.zero:
+                continue
+            if length < 1e-9:
+                return None
+            line /= length
+            back, ahead = slide(a, -line), slide(b, line)
+            room = back.length_squared + ahead.length_squared
+            if room < 0.05:
+                return None                     # kẹt: cả 2 đầu đều không trượt được
+            step = (want - length) / room
+            for node, way in ((a, back), (b, ahead)):
+                if way.length_squared < 1e-12:
+                    continue
+                moves[node] = moves.get(node, self.move[node]) + way * step
+                if moves[node].length > cap:
+                    return None
+                for other, *_rest in self.links(node):
+                    if other not in waiting:
+                        waiting.add(other)
+                        queue.append(other)
+        return None
+
+    # ---- kiểm tra trước khi nhận
+    def fits(self, moves, cap):
+        """Không dời quá xa, mọi cạnh quanh đó đủ dài, không cạnh nào quay đầu, không mặt nào lật."""
+        cap *= 1.0001
+        faces = set()
+        for node, offset in moves.items():
+            if offset.length > cap:
+                return False
+            for e, i, j, other in self.links(node):
+                old = self.base[j] - self.base[i]
+                a = self.base[i] + offset
+                b = self.base[j] + moves.get(other, self.move[other])
+                if e.calc_length() > self.zero and (is_short(a, b, self.limit * 1.0002) or (b - a).dot(old) <= 0.0):
+                    return False
+            for v in self.members[node]:
+                faces.update(v.link_faces)
+        for f in faces:
+            old = plane_normal(self.points(f))
+            pts = []
+            for v in f.verts:
+                node = self.node_of(v)
+                pts.append(self.base[v.index] + moves.get(node, self.move[node]))
+            if old.length > 0.5 and plane_normal(pts).dot(old) <= (0.0 if self.is_strip(f) else 0.5):
+                return False
+        return True
+
+    # ---- chạy
+    def clusters(self):
+        """Cụm = các nút nối nhau qua cạnh ngắn. Trả về [(nút, cạnh ngắn)]."""
+        joined = {}
+        for e in self.short:
+            a, b = (self.node_of(v) for v in e.verts)
+            if a != b:
+                joined.setdefault(a, []).append((e, b))
+                joined.setdefault(b, []).append((e, a))
+        seen, out = set(), []
+        for start in joined:
+            if start in seen:
+                continue
+            seen.add(start)
+            nodes, edges, stack = [], {}, [start]
+            while stack:
+                node = stack.pop()
+                nodes.append(node)
+                for e, other in joined[node]:
+                    edges[e] = None
+                    if other not in seen:
+                        seen.add(other)
+                        stack.append(other)
+            out.append((nodes, list(edges)))
+        return out
+
+    def lengths(self, edges):
+        out = []
+        for e in edges:
+            i, j = (v.index for v in e.verts)
+            a, b = (self.node_of(v) for v in e.verts)
+            out.append((self.base[i] + self.move[a] - self.base[j] - self.move[b]).length)
+        return out
+
+    def even_factors(self, groups, need):
+        """Dải vát đi qua nhiều cụm: chỗ nào đang rộng bằng nhau thì nới cùng tỉ lệ để dải không phình khúc."""
+        owner = {e: k for k, (_n, edges) in enumerate(groups) for e in edges}
+        parent = list(range(len(groups)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = i = parent[parent[i]]
+            return i
+
+        for f in {f for e in self.short for f in e.link_faces}:
+            if len(f.verts) != 4:
+                continue
+            for e, g in ((f.edges[0], f.edges[2]), (f.edges[1], f.edges[3])):
+                if e in owner and g in owner and owner[e] != owner[g]:
+                    a, b = self.lengths((e, g))
+                    if abs(a - b) <= 0.1 * max(a, b):
+                        parent[find(owner[e])] = find(owner[g])
+        top = {}
+        for k in range(len(groups)):
+            top[find(k)] = max(top.get(find(k), 1.0), need[k])
+        return [top[find(k)] if top[find(k)] <= need[k] * 1.5 else need[k] for k in range(len(groups))]
+
+    def grow(self, jobs, way):
+        """Nới mọi cụm cùng lúc bằng cách phóng (cụm cạnh nhau trên 1 dải vát phải dời cùng nhau). Trả về các cụm không hợp."""
+        tried = {}
+        for job in jobs:
+            moves, cap = self.grow_moves(job, way)
+            if moves and max(m.length for m in moves.values()) <= cap:
+                tried[job.name] = job, {n: self.move[n] for n in moves}, cap
+                self.move.update(moves)
+        while True:                             # bỏ cụm không hợp thì cụm kề có thể không hợp theo
+            bad = [k for k, (job, _old, cap) in tried.items() if not self.fits({n: self.move[n] for n in job.nodes}, cap)]
+            if not bad:
+                break
+            for k in bad:
+                self.move.update(tried.pop(k)[1])
+        return [job for job in jobs if job.name not in tried]
+
+    def grow_moves(self, job, way):
+        """way: (mặt nào phải giữ, nới đều theo dải, chịu rời khỏi mặt)."""
+        rule, even, loose = way
+        center, miss, rank = self.apex(job.nodes, rule == 'ANCHORED')
+        if not loose and miss > self.limit * 0.05:
+            return None, 0.0
+        lengths = self.lengths(job.edges)
+        need = self.target(self.base[job.nodes[0]]) / max(min(lengths), 1e-9)
+        if even:
+            need = max(need, job.even)
+        cap = self.limit * (WIDEN_OFF if loose else WIDEN_CORNER if rank > 1 else WIDEN_MOVE)
+        return self.scaled(job.nodes, center, need), cap
+
+    def push_each(self, jobs, rule):
+        cap = self.limit * (WIDEN_OFF if rule == 'FREE' else WIDEN_MOVE)
+        left = []
+        for job in jobs:
+            moves = self.push(job.edges, rule, cap)
+            if moves is None or (moves and not self.fits(moves, cap)):
+                left.append(job)
+            else:
+                self.move.update(moves)
+        return left
+
+    def run(self):
+        """Trả về số cụm không nới được."""
+        jobs = [_Cluster(k, nodes, edges) for k, (nodes, edges) in enumerate(self.clusters())]
+        need = []
+        for job in jobs:
+            lengths = self.lengths(job.edges)
+            need.append(self.target(self.base[job.nodes[0]]) / max(min(lengths), 1e-9))
+            job.mixed = max(lengths) > 2.0 * min(lengths)
+        for job, even in zip(jobs, self.even_factors([(j.nodes, j.edges) for j in jobs], need)):
+            job.even = even
+        ways = [(rule, even, False) for rule in ('ALL', 'ANCHORED') for even in (True, False)]
+        left = jobs
+        for _ in range(3):                      # cụm bên cạnh nới xong có thể nhường chỗ
+            before = len(left)
+            for way in ways:
+                left = self.grow([j for j in left if not j.mixed], way) + [j for j in left if j.mixed]
+            for rule in ('ALL', 'ANCHORED'):
+                left = self.push_each(left, rule)
+            for way in ways:
+                left = self.grow(left, way)
+            left = self.grow(left, ('ANCHORED', False, True))       # 2 mặt lớn lệch tầng nhau: đành rời khỏi mặt 1 chút
+            left = self.push_each(left, 'FREE')
+            if not left or len(left) == before:
+                break
+        to_local = self.to_mm.inverted()
+        for node, offset in self.move.items():
+            if offset.length_squared:
+                offset = to_local @ offset
+                for v in self.members[node]:
+                    v.co += offset
+        return len(left)
+
+
+def fix_short_edges(context, objs):
+    props = context.scene.mesh_doctor
+    for obj in objs:
+        bm = bmesh.from_edit_mesh(obj.data)
+        job = _Widen(bm, mm_matrix(obj, context.scene), props.short_edge_mm, props.zero_threshold)
+        if job.short:
+            job.run()
+            bm.normal_update()
+            bmesh.update_edit_mesh(obj.data)
+
+
+# -------------------------------------------------------------------
 # SỬA: UV
 # -------------------------------------------------------------------
 def uv_groups(faces, uv_layer):
@@ -1477,6 +1950,8 @@ class MESHDOCTOR_OT_FixIssue(bpy.types.Operator):
                                  "Đang có Interior Faces thì nên Fix mục đó trước",
             "INTERIOR": "Xóa mặt khuất trong lòng khối, rồi weld lại góc vỏ bị nó giữ rời (theo khối, như Smart Merge)",
             "NON_MANIFOLD": "Weld theo khối, tách chỗ dính, xóa phần rời, bịt lỗ. Tấm phẳng thì không bịt",
+            "SHORT_EDGE": "Nới cạnh ra đủ mức tối thiểu: đỉnh trượt trên mặt sẵn có nên mặt phẳng vẫn phẳng, góc vẫn đứng yên. "
+                          "Chỗ lưới quá dày thì để lại, không làm méo hình. Nên Fix mục này trước Unweld",
         }.get(properties.check_type, cls.bl_description)
 
     def execute(self, context):
@@ -1515,11 +1990,18 @@ class MESHDOCTOR_OT_FixIssue(bpy.types.Operator):
             fix_concave(context, objs)
         elif check_type in {"ZERO_FACE", "ZERO_EDGE"}:
             fix_zero(context, objs, check_type)
+        elif check_type == "SHORT_EDGE":
+            fix_short_edges(context, objs)
         elif check_type in UV_TYPES:
             fix_uv_issue(objs, check_type)
 
         after, _owners = select_by_check_type(context, check_type, objs)
-        for other in {"UNWELD", "UNWELD_BLOCK"} - {check_type}:        # weld / tách làm đổi 2 mục này
+        others = {"UNWELD", "UNWELD_BLOCK"} - {check_type}             # weld / tách / nới làm đổi các mục này
+        if check_type == "SHORT_EDGE":
+            others.add("INTERIOR")
+            if after:
+                note = ": lưới chỗ đó quá dày hoặc bị kẹt, nới ra sẽ méo hình. Nên bớt cạnh / gộp điểm ở phần đang chọn"
+        for other in others:
             if getattr(context.scene.mesh_doctor, f"count_{other}") >= 0 and smart_merge():
                 count_issue(context, other, objs)
         left = f", còn {after}" if after else ""
@@ -1575,6 +2057,7 @@ class MESHDOCTOR_PT_MainPanel(bpy.types.Panel):
         box_settings.prop(props, "merge_dist")
         box_settings.prop(props, "nudge_dist")
         box_settings.prop(props, "zero_threshold")
+        box_settings.prop(props, "short_edge_mm")
         box_settings.prop(props, "uv_stretch_limit", slider=True)
         box_settings.prop(props, "uv_compress_limit", slider=True)
 
@@ -1596,6 +2079,8 @@ class MESHDOCTOR_PT_MainPanel(bpy.types.Panel):
             count = getattr(props, f"count_{check_id}")
             badge = "[ ? ]" if count < 0 else "[ OK ]" if count == 0 else f"[ {count} ]"
             warn = level == 'WARN'
+            if check_id == "SHORT_EDGE":
+                label = f"{label} < {props.short_edge_mm:.4g} mm"
             split = box_list.split(factor=0.62, align=True)
 
             # Cột 1: Tên lỗi + Số lượng
